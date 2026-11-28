@@ -80,7 +80,6 @@ jobs:
 
           res = 'android/app/src/main/res'
 
-          # Remove previous empty or malformed generated resource folders.
           for name in os.listdir(res):
               if name.startswith('mipmap-') or name == 'values':
                   path = os.path.join(res, name)
@@ -89,7 +88,6 @@ jobs:
                   else:
                       os.remove(path)
 
-          # Recreate required resource folders.
           os.makedirs(os.path.join(res, 'values'), exist_ok=True)
 
           app_name = xml.escape(os.environ['APP_NAME'].strip())
@@ -105,11 +103,11 @@ jobs:
           with open(os.path.join(res, 'values', 'strings.xml'), 'w', encoding='utf-8') as f:
               f.write(strings)
 
-          print('Android resource folders cleaned and prepared.')
+          print('Android resources prepared.')
           print('App name and website URL configured.')
           PY
 
-      - name: Download favicon and generate launcher icons
+      - name: Detect website favicon and generate launcher icons
         env:
           WEBSITE_URL: ${{ inputs.website_url }}
         run: |
@@ -118,14 +116,195 @@ jobs:
           python3 - <<'PY'
           import os
           import io
+          import re
           import urllib.request
-          from urllib.parse import urlparse
-          from PIL import Image, ImageDraw
+          import urllib.parse
+          from html.parser import HTMLParser
+          from PIL import Image, ImageDraw, ImageFont
 
           website = os.environ['WEBSITE_URL'].strip()
-          host = urlparse(website).hostname
+          parsed = urllib.parse.urlparse(website)
+          origin = f'{parsed.scheme}://{parsed.netloc}'
+          headers = {
+              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36'
+          }
 
-          icon_url = f'https://www.google.com/s2/favicons?domain={host}&sz=256'
+          class IconParser(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.icons = []
+
+              def handle_starttag(self, tag, attrs):
+                  if tag.lower() != 'link':
+                      return
+
+                  attrs = dict(attrs)
+                  rel = (attrs.get('rel') or '').lower()
+                  href = attrs.get('href')
+
+                  if not href:
+                      return
+
+                  if 'icon' in rel or 'apple-touch-icon' in rel:
+                      sizes = attrs.get('sizes', '')
+                      self.icons.append((href, rel, sizes))
+
+          candidates = []
+
+          # Try to inspect the actual website HTML.
+          try:
+              req = urllib.request.Request(website, headers=headers)
+              with urllib.request.urlopen(req, timeout=20) as response:
+                  html_data = response.read(2 * 1024 * 1024)
+                  final_url = response.geturl()
+
+              parser = IconParser()
+              parser.feed(html_data.decode('utf-8', errors='replace'))
+
+              for href, rel, sizes in parser.icons:
+                  absolute = urllib.parse.urljoin(final_url, href)
+                  if absolute.startswith(('http://', 'https://')):
+                      candidates.append((absolute, rel, sizes))
+
+              print(f'HTML favicon links found: {len(candidates)}')
+
+          except Exception as error:
+              print('Could not read website HTML:', error)
+
+          # Also try common favicon paths.
+          common_paths = [
+              '/favicon.ico',
+              '/favicon.png',
+              '/favicon.jpg',
+              '/apple-touch-icon.png',
+              '/apple-touch-icon-precomposed.png',
+              '/android-chrome-512x512.png',
+              '/android-chrome-192x192.png',
+          ]
+
+          for path in common_paths:
+              candidates.append((origin + path, 'common', ''))
+
+          # Remove duplicate URLs.
+          seen = set()
+          unique = []
+          for item in candidates:
+              if item[0] not in seen:
+                  seen.add(item[0])
+                  unique.append(item)
+
+          def size_score(size_text):
+              match = re.search(r'(\d+)\s*x\s*(\d+)', size_text or '', re.I)
+              if match:
+                  return min(int(match.group(1)), int(match.group(2)))
+              if 'any' in (size_text or '').lower():
+                  return 512
+              return 0
+
+          # Prefer large icons and Apple touch icons, but still try all candidates.
+          unique.sort(
+              key=lambda item: (
+                  size_score(item[2]),
+                  1 if 'apple-touch-icon' in item[1] else 0,
+                  1 if 'icon' in item[1] else 0
+              ),
+              reverse=True
+          )
+
+          icon = None
+          selected_url = None
+
+          for url, rel, sizes_hint in unique[:20]:
+              try:
+                  req = urllib.request.Request(url, headers=headers)
+                  with urllib.request.urlopen(req, timeout=15) as response:
+                      data = response.read(5 * 1024 * 1024 + 1)
+
+                  if len(data) > 5 * 1024 * 1024:
+                      print('Skipping oversized icon:', url)
+                      continue
+
+                  candidate_image = Image.open(io.BytesIO(data))
+
+                  # For multi-frame ICOs, select the largest available frame.
+                  try:
+                      frames = []
+                      for frame_index in range(getattr(candidate_image, 'n_frames', 1)):
+                          candidate_image.seek(frame_index)
+                          frames.append(candidate_image.copy())
+                      candidate_image = max(
+                          frames,
+                          key=lambda frame: frame.width * frame.height
+                      )
+                  except Exception:
+                      pass
+
+                  candidate_image = candidate_image.convert('RGBA')
+
+                  if candidate_image.width < 24 or candidate_image.height < 24:
+                      print('Skipping small icon:', url)
+                      continue
+
+                  if candidate_image.width > 4096 or candidate_image.height > 4096:
+                      print('Skipping excessively large icon:', url)
+                      continue
+
+                  icon = candidate_image
+                  selected_url = url
+                  print('Website icon successfully detected:', url)
+                  print('Original icon size:', icon.size)
+                  break
+
+              except Exception as error:
+                  print('Icon candidate failed:', url, '|', error)
+
+          # PRIME branded fallback if the website has no usable icon.
+          if icon is None:
+              print('No usable website icon found. Creating PRIME fallback.')
+
+              icon = Image.new('RGBA', (512, 512), (13, 16, 34, 255))
+              draw = ImageDraw.Draw(icon)
+
+              draw.rounded_rectangle(
+                  (32, 32, 480, 480),
+                  radius=115,
+                  fill=(25, 30, 60, 255),
+                  outline=(123, 83, 255, 255),
+                  width=18
+              )
+
+              draw.rounded_rectangle(
+                  (80, 80, 432, 432),
+                  radius=90,
+                  fill=(25, 30, 60, 255)
+              )
+
+              try:
+                  font = ImageFont.truetype(
+                      '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',
+                      250
+                  )
+              except Exception:
+                  font = ImageFont.load_default()
+
+              text = 'P'
+              bbox = draw.textbbox((0, 0), text, font=font)
+              tw = bbox[2] - bbox[0]
+              th = bbox[3] - bbox[1]
+
+              draw.text(
+                  ((512 - tw) / 2 - bbox[0], (512 - th) / 2 - bbox[1] - 8),
+                  text,
+                  font=font,
+                  fill=(190, 145, 255, 255)
+              )
+
+          # Crop image to square while preserving its main content.
+          width, height = icon.size
+          side = min(width, height)
+          left = (width - side) // 2
+          top = (height - side) // 2
+          icon = icon.crop((left, top, left + side, top + side))
 
           sizes = {
               'mipmap-mdpi': 48,
@@ -135,44 +314,6 @@ jobs:
               'mipmap-xxxhdpi': 192
           }
 
-          try:
-              request = urllib.request.Request(
-                  icon_url,
-                  headers={'User-Agent': 'Mozilla/5.0'}
-              )
-
-              data = urllib.request.urlopen(request, timeout=20).read()
-              icon = Image.open(io.BytesIO(data)).convert('RGBA')
-
-              if icon.width < 32 or icon.height < 32:
-                  raise ValueError('Icon image is too small')
-
-              print('Website favicon downloaded successfully.')
-
-          except Exception as error:
-              print('Favicon download failed:', error)
-              print('Creating fallback icon.')
-
-              icon = Image.new(
-                  'RGBA',
-                  (256, 256),
-                  (11, 17, 35, 255)
-              )
-
-              draw = ImageDraw.Draw(icon)
-
-              draw.rounded_rectangle(
-                  (20, 20, 236, 236),
-                  radius=48,
-                  fill=(105, 230, 245, 255)
-              )
-
-              draw.text(
-                  (82, 105),
-                  'WEB',
-                  fill=(9, 13, 28, 255)
-              )
-
           res = 'android/app/src/main/res'
 
           for folder, size in sizes.items():
@@ -180,17 +321,17 @@ jobs:
               os.makedirs(directory, exist_ok=True)
 
               output = os.path.join(directory, 'ic_launcher.png')
-
               resized = icon.resize(
                   (size, size),
                   Image.Resampling.LANCZOS
               )
-
               resized.save(output, format='PNG')
 
               print(f'Generated {output} ({size}x{size})')
 
-          print('All launcher icons generated.')
+          print('Launcher icon generation completed.')
+          if selected_url:
+              print('Icon source:', selected_url)
           PY
 
       - name: Build debug APK
